@@ -23,6 +23,13 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 // A fingerprinted record must match both the admitted run and the live process.
+fn remove_box_disks(box_home: &std::path::Path) {
+    use crate::disk::constants::filenames;
+    for name in [filenames::CONTAINER_DISK, filenames::GUEST_ROOTFS_DISK] {
+        let _ = std::fs::remove_file(box_home.join("disks").join(name));
+    }
+}
+
 fn reconnect_for_cleanup(
     config: &BoxConfig,
     layout: &BoxFilesystemLayout,
@@ -2088,6 +2095,13 @@ impl RuntimeImpl {
                 }
             }
 
+            let disks_dir = box_impl.config.box_home.join("disks");
+            let owners = self.base_disk_mgr.backing().owners_under(&disks_dir)?;
+            let mut intent = if owners.is_empty() {
+                None
+            } else {
+                Some(self.base_disk_mgr.backing().begin(&owners, &[])?)
+            };
             // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
             let affected_base_ids = self
                 .base_disk_mgr
@@ -2096,9 +2110,12 @@ impl RuntimeImpl {
                 .unwrap_or_default();
 
             // 2. Delete container disk file
-            let disks_dir = box_impl.config.box_home.join("disks");
-            let container = disks_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
-            let _ = std::fs::remove_file(&container);
+            remove_box_disks(&box_impl.config.box_home);
+            if intent.as_ref().is_some_and(|op| op.owners_are_gone()) {
+                if let Some(op) = intent.take() {
+                    let _ = op.commit();
+                }
+            }
 
             // 3. Remove all snapshots for this box (files + DB records).
             self.snapshot_mgr
@@ -2355,8 +2372,20 @@ impl RuntimeImpl {
             }
         }
 
+        let disks_dir = config.box_home.join("disks");
+        let owners = self.base_disk_mgr.backing().owners_under(&disks_dir)?;
+        let mut intent = if owners.is_empty() {
+            None
+        } else {
+            Some(self.base_disk_mgr.backing().begin(&owners, &[])?)
+        };
         // Remove from BoxManager (database-first), then invalidate cache and finish exec tokens atomically
-        self.box_manager.remove_box(id)?;
+        if let Err(error) = self.box_manager.remove_box(id) {
+            if let Some(op) = intent {
+                let _ = op.abort();
+            }
+            return Err(error);
+        }
         self.finish_removed_box_state(id, config.name.as_deref(), force);
 
         // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
@@ -2367,9 +2396,12 @@ impl RuntimeImpl {
             .unwrap_or_default();
 
         // 2. Delete container disk file
-        let disks_dir = config.box_home.join("disks");
-        let container = disks_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
-        let _ = std::fs::remove_file(&container);
+        remove_box_disks(&config.box_home);
+        if intent.as_ref().is_some_and(|op| op.owners_are_gone()) {
+            if let Some(op) = intent.take() {
+                let _ = op.commit();
+            }
+        }
 
         // 3. Remove all snapshots for this box (files + DB records).
         self.snapshot_mgr
@@ -2505,14 +2537,43 @@ impl RuntimeImpl {
         // Move staging dir to canonical path (cross-fs safe: staging may be on
         // a different filesystem than the boxes dir).
         let box_home = self.layout.boxes_dir().join(box_id.as_str());
-        move_dir_cross_fs(&staging_dir, &box_home).map_err(|e| {
-            BoxliteError::Storage(format!(
+        let mut clone_intent = if let Some(dependency) = clone_dependency.as_ref() {
+            let base = self
+                .base_disk_mgr
+                .store()
+                .find_by_id(&dependency.base_disk_id)?
+                .ok_or_else(|| {
+                    BoxliteError::NotFound(format!(
+                        "clone base '{}' not found",
+                        dependency.base_disk_id
+                    ))
+                })?;
+            let target = box_home
+                .join("disks")
+                .join(crate::disk::constants::filenames::CONTAINER_DISK);
+            Some(self.base_disk_mgr.backing().begin(
+                &[],
+                &[(
+                    base.disk_info().base_path.clone(),
+                    target.to_string_lossy().into_owned(),
+                )],
+            )?)
+        } else {
+            None
+        };
+        if let Err(e) = move_dir_cross_fs(&staging_dir, &box_home) {
+            if !box_home.exists() {
+                if let Some(intent) = clone_intent.take() {
+                    let _ = intent.abort();
+                }
+            }
+            return Err(BoxliteError::Storage(format!(
                 "Failed to move {} to {}: {}",
                 staging_dir.display(),
                 box_home.display(),
                 e
-            ))
-        })?;
+            )));
+        }
 
         let engine_kind = options.advanced.vmm.unwrap_or_default();
         let mut config = BoxConfig {
@@ -2549,9 +2610,16 @@ impl RuntimeImpl {
             )
             .await
         {
-            let _ = std::fs::remove_dir_all(&config.box_home);
+            let removed =
+                std::fs::remove_dir_all(&config.box_home).is_ok() || !config.box_home.exists();
             config.sockets().remove();
+            if removed && let Some(intent) = clone_intent.take() {
+                let _ = intent.abort();
+            }
             return Err(e);
+        }
+        if let Some(intent) = clone_intent.take() {
+            intent.commit()?;
         }
 
         self.get(box_id.as_str()).await?.ok_or_else(|| {
@@ -2648,13 +2716,6 @@ impl RuntimeImpl {
         self.disk_lock_manager.clear_all_locks()?;
         self.lock_manager.clear_all_locks()?;
 
-        // Phase 0: Scan filesystem for orphaned directories (no DB record)
-        // These can occur when:
-        // - Box creation succeeded but DB persist failed
-        // - Process crashed after directory creation but before DB insert
-        // - Old boxes from before persistence was implemented
-        self.cleanup_orphaned_directories()?;
-
         let persisted = self.box_manager.all_boxes(true)?;
 
         // Phase 1: Clean up boxes that shouldn't persist
@@ -2707,6 +2768,15 @@ impl RuntimeImpl {
         for box_id in &boxes_to_remove {
             // Find the config to get box_home path
             if let Some((config, _)) = persisted.iter().find(|(c, _)| &c.id == box_id) {
+                let owners = self
+                    .base_disk_mgr
+                    .backing()
+                    .owners_under(&config.box_home.join("disks"))?;
+                let mut intent = if owners.is_empty() {
+                    None
+                } else {
+                    Some(self.base_disk_mgr.backing().begin(&owners, &[])?)
+                };
                 // Clean up box directory + binding symlink if they exist
                 config.sockets().remove();
                 if config.box_home.exists()
@@ -2718,6 +2788,11 @@ impl RuntimeImpl {
                         error = %e,
                         "Failed to cleanup box directory during recovery"
                     );
+                }
+                if intent.as_ref().is_some_and(|op| op.owners_are_gone()) {
+                    if let Some(op) = intent.take() {
+                        let _ = op.commit();
+                    }
                 }
             }
 
@@ -2800,6 +2875,14 @@ impl RuntimeImpl {
                 }
             }
         }
+
+        // Resolve only disks named by write-ahead intents, after interrupted
+        // snapshot moves have been restored.
+        if let Err(error) = self.base_disk_mgr.backing().recover() {
+            tracing::warn!(%error, "Failed to resolve backing intents");
+        }
+
+        self.cleanup_orphaned_directories()?;
 
         // Phase 2: Recover remaining valid boxes
         let persisted = self.box_manager.all_boxes(true)?;
@@ -3227,6 +3310,7 @@ impl RuntimeImpl {
         if orphaned.is_empty() {
             return Ok(());
         }
+        let parents = self.base_disk_mgr.backing().all_parents()?;
 
         tracing::info!(
             count = orphaned.len(),
@@ -3235,6 +3319,11 @@ impl RuntimeImpl {
 
         for orphan_id in orphaned {
             let orphan_dir = boxes_dir.join(orphan_id);
+            let canonical = crate::db::backing::canon(&orphan_dir);
+            if parents.iter().any(|parent| parent.starts_with(&canonical)) {
+                tracing::info!(path = %orphan_dir.display(), "Retaining orphan directory with backing dependents");
+                continue;
+            }
             if crate::util::PidFileReader::at(orphan_dir.join("shim.pid"))
                 .live_shim()
                 .is_some()
@@ -3257,6 +3346,15 @@ impl RuntimeImpl {
                 orphan_dir.join(crate::runtime::layout::dirs::SOCKETS_DIR),
             )
             .remove();
+            let owners = self
+                .base_disk_mgr
+                .backing()
+                .owners_under(&orphan_dir.join("disks"))?;
+            let intent = if owners.is_empty() {
+                None
+            } else {
+                Some(self.base_disk_mgr.backing().begin(&owners, &[])?)
+            };
             if let Err(e) = std::fs::remove_dir_all(&orphan_dir) {
                 tracing::error!(
                     box_id = %orphan_id,
@@ -3264,6 +3362,8 @@ impl RuntimeImpl {
                     error = %e,
                     "Failed to remove orphaned box directory"
                 );
+            } else if let Some(op) = intent {
+                let _ = op.commit();
             }
         }
 

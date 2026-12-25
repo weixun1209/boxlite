@@ -7,7 +7,7 @@
 //! Each table has queryable columns for efficient filtering + JSON blob for full data.
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 12;
 
 /// Schema version tracking table.
 pub const SCHEMA_VERSION_TABLE: &str = r#"
@@ -150,6 +150,19 @@ CREATE TABLE IF NOT EXISTS snapshot (
 CREATE INDEX IF NOT EXISTS idx_snapshot_box ON snapshot(box_id);
 "#;
 
+/// Real QCOW2 parent edges only. `intent` is the write-ahead state.
+pub const DISK_BACKING_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS disk_backing (
+    parent TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('intent','done')) DEFAULT 'done',
+    PRIMARY KEY (parent, owner)
+);
+CREATE INDEX IF NOT EXISTS idx_disk_backing_parent ON disk_backing(parent);
+CREATE INDEX IF NOT EXISTS idx_disk_backing_owner ON disk_backing(owner);
+CREATE INDEX IF NOT EXISTS idx_disk_backing_state ON disk_backing(state);
+"#;
+
 /// Get all schema creation statements.
 pub fn all_schemas() -> Vec<&'static str> {
     vec![
@@ -161,5 +174,6 @@ pub fn all_schemas() -> Vec<&'static str> {
         BASE_DISK_TABLE,
         BASE_DISK_REF_TABLE,
         SNAPSHOT_TABLE,
+        DISK_BACKING_TABLE,
     ]
 }

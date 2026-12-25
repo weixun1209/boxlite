@@ -87,6 +87,10 @@ impl BaseDiskStore {
         Self { db }
     }
 
+    pub(crate) fn db(&self) -> Database {
+        self.db.clone()
+    }
+
     /// Insert a new base disk record.
     ///
     /// Serializes `BaseDisk` to JSON and extracts queryable columns.

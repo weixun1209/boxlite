@@ -21,7 +21,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+#[cfg(test)]
+use boxlite_shared::errors::BoxliteError;
+use boxlite_shared::errors::BoxliteResult;
 use serde::{Deserialize, Serialize};
 
 use crate::db::base_disk::BaseDiskStore;
@@ -78,6 +80,7 @@ use crate::disk::constants::filenames as disk_filenames;
 pub(crate) struct BaseDiskManager {
     bases_dir: PathBuf,
     store: BaseDiskStore,
+    backing: crate::db::BackingDb,
 }
 
 impl BaseDiskManager {
@@ -91,12 +94,21 @@ impl BaseDiskManager {
         let bases_dir = bases_dir
             .canonicalize()
             .unwrap_or_else(|_| bases_dir.clone());
-        Self { bases_dir, store }
+        let backing = crate::db::BackingDb::new(store.db());
+        Self {
+            bases_dir,
+            store,
+            backing,
+        }
     }
 
     /// Expose the underlying store for direct queries (list, find, etc.).
     pub(crate) fn store(&self) -> &BaseDiskStore {
         &self.store
+    }
+
+    pub(crate) fn backing(&self) -> &crate::db::BackingDb {
+        &self.backing
     }
 
     /// The bases root directory.
@@ -144,45 +156,6 @@ impl BaseDiskManager {
         Ok(base)
     }
 
-    /// Caller holds disk admission for the boxes whose backing relationships can change.
-    /// A scan error leaves the candidate in place; an empty result must cover every root.
-    pub(crate) fn has_backing_dependency(
-        &self,
-        boxes_dir: &Path,
-        candidate: &Path,
-    ) -> BoxliteResult<bool> {
-        let candidate = candidate.canonicalize()?;
-        let boxes = walkdir::WalkDir::new(boxes_dir)
-            .min_depth(1)
-            .into_iter()
-            .filter_entry(|entry| {
-                entry.depth() != 2
-                    || entry.file_name() == "disks"
-                    || entry.file_name() == super::constants::dirs::SNAPSHOTS_DIR
-            });
-        let bases = walkdir::WalkDir::new(&self.bases_dir)
-            .min_depth(1)
-            .max_depth(1);
-        for entry in boxes.chain(bases) {
-            let entry = entry.map_err(std::io::Error::from)?;
-            let path = entry.path();
-            if entry.file_type().is_symlink() && fs::metadata(path)?.is_dir() {
-                return Err(boxlite_shared::errors::BoxliteError::Storage(format!(
-                    "Cannot verify disk dependencies beneath symlink {}",
-                    path.display()
-                )));
-            }
-            if path != candidate
-                && path.extension().is_some_and(|ext| ext == "qcow2")
-                && !entry.file_type().is_dir()
-                && super::qcow2::chain_references(path, &candidate)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Every base file something still depends on, following chains to the end.
     ///
     /// Three dimensions have to be covered or live data becomes reachable:
@@ -204,6 +177,7 @@ impl BaseDiskManager {
     /// aborts rather than under-reporting references and deleting a live base.
     /// Chains deeper than `MAX_BACKING_CHAIN_DEPTH` are capped at that depth;
     /// this remains one of two independent guards in [`Self::gc_orphans`].
+    #[cfg(test)]
     pub(crate) fn referenced_backing_paths(
         &self,
         boxes_dir: &Path,
@@ -357,7 +331,7 @@ impl BaseDiskManager {
     /// file into place before inserting its row, so a fresh entry looks unclaimed
     /// for a moment. `RuntimeLock` already excludes a concurrent installer; the
     /// grace period costs nothing and removes the reliance on that.
-    pub(crate) fn gc_orphans(&self, boxes_dir: &Path) -> BoxliteResult<usize> {
+    pub(crate) fn gc_orphans(&self, _boxes_dir: &Path) -> BoxliteResult<usize> {
         let entries = match fs::read_dir(&self.bases_dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -371,7 +345,7 @@ impl BaseDiskManager {
                 return Ok(0);
             }
         };
-        let referenced = self.referenced_backing_paths(boxes_dir)?;
+        let referenced: HashSet<PathBuf> = self.backing.all_parents()?.into_iter().collect();
         let now = SystemTime::now();
 
         let mut removed = 0;
@@ -425,6 +399,14 @@ impl BaseDiskManager {
                 continue;
             }
 
+            let canonical = crate::db::backing::canon(&path);
+            let intent = match self.backing.begin(std::slice::from_ref(&canonical), &[]) {
+                Ok(op) => op,
+                Err(e) => {
+                    tracing::warn!(path=%path.display(), %e, "GC: cannot persist deletion intent");
+                    continue;
+                }
+            };
             tracing::info!(
                 path = %path.display(),
                 size_mb = metadata.len() / (1024 * 1024),
@@ -432,10 +414,16 @@ impl BaseDiskManager {
             );
             match fs::remove_file(&path) {
                 Ok(()) => {
+                    if let Err(e) = intent.commit() {
+                        tracing::warn!(path=%path.display(), %e, "GC: cannot finalize relation deletion");
+                    }
                     removed += 1;
                     reclaimed_bytes += metadata.len();
                 }
-                Err(e) => tracing::warn!("GC: failed to remove {}: {}", path.display(), e),
+                Err(e) => {
+                    let _ = intent.abort();
+                    tracing::warn!("GC: failed to remove {}: {}", path.display(), e)
+                }
             }
         }
 
@@ -469,6 +457,20 @@ impl BaseDiskManager {
 
         // Fork: move container → bases/{id}.qcow2, create COW child at original path
         let base_file = self.bases_dir.join(format!("{}.qcow2", base_disk_id));
+        let mut edges = vec![(
+            base_file.to_string_lossy().into_owned(),
+            container.to_string_lossy().into_owned(),
+        )];
+        if let Some(parent) = super::read_backing_file_path(&container)? {
+            edges.push((parent, base_file.to_string_lossy().into_owned()));
+        }
+        let intent = self.backing.begin(
+            &[
+                container.to_string_lossy().into_owned(),
+                base_file.to_string_lossy().into_owned(),
+            ],
+            &edges,
+        )?;
         let forked = super::fork_qcow2(&container, &base_file)?;
         let disk_info = super::DiskInfo::from(&forked);
         // forked is persistent (won't be deleted on drop)
@@ -487,6 +489,7 @@ impl BaseDiskManager {
 
         // Track the source box's dependency on this base disk.
         self.store.add_ref(&disk.id, source_box_id)?;
+        intent.commit()?;
 
         Ok(disk)
     }
@@ -496,79 +499,59 @@ impl BaseDiskManager {
     /// Queries the `base_disk_ref` table for dependents. If none exist,
     /// checks on-disk dependencies before deleting. The caller holds disk admissions
     /// for the registered boxes throughout collection, including the parent cascade.
-    pub(crate) fn try_gc_base(&self, base_disk_id: &BaseDiskID, boxes_dir: &Path) {
+    pub(crate) fn try_gc_base(&self, base_disk_id: &BaseDiskID, _boxes_dir: &Path) {
         let record = match self.store.find_by_id(base_disk_id) {
             Ok(Some(r)) => r,
             _ => return,
         };
-
-        // Only auto-cleanup clone bases (snapshots/rootfs require explicit removal)
         if record.kind() != BaseDiskKind::CloneBase {
             return;
         }
-
-        // DB query for dependents — if any exist, keep the base
         if self.store.has_dependents(base_disk_id).unwrap_or(true) {
             return;
         }
-
-        // Read parent BEFORE deleting file (we need the qcow2 header)
         let base_file = record.disk_info().to_path_buf();
-        match self.has_backing_dependency(boxes_dir, &base_file) {
-            Ok(false) => {}
-            Ok(true) => return,
-            Err(error) => {
-                tracing::debug!(%base_disk_id, %error, "Keeping base after incomplete disk inspection");
-                return;
-            }
+        if self.backing.is_referenced(&base_file).unwrap_or(true) {
+            return;
         }
-        let parent = match self.find_parent_base(&base_file) {
-            Ok(parent) => parent,
+        let parent = self.backing.parent(&base_file).ok().flatten();
+        let owner = crate::db::backing::canon(&base_file);
+        let intent = match self.backing.begin(std::slice::from_ref(&owner), &[]) {
+            Ok(op) => op,
             Err(error) => {
-                tracing::warn!(%base_disk_id, %error, "Could not inspect backing chain before deleting base");
+                tracing::warn!(%base_disk_id, %error, "Cannot persist base deletion intent");
                 return;
             }
         };
-
-        // Delete DB record and file
         if let Err(error) = self.store.delete(record.id()) {
-            tracing::warn!(%base_disk_id, %error, "Could not remove base record");
+            let _ = intent.abort();
+            tracing::warn!(%base_disk_id, %error, "Cannot delete base record");
             return;
         }
         if let Err(error) = fs::remove_file(&base_file) {
-            tracing::warn!(%base_disk_id, %error, "Could not remove base file");
+            tracing::warn!(%base_disk_id, %error, "Cannot delete base file; intent retained");
             return;
         }
-
-        tracing::info!(
-            base_disk_id = %record.id(),
-            "Garbage-collected clone base (no dependents)"
-        );
-
-        // Cascade to parent base disk
+        if let Err(error) = intent.commit() {
+            tracing::warn!(%base_disk_id, %error, "Cannot finalize base relation deletion");
+        }
+        tracing::info!(base_disk_id = %record.id(), "Garbage-collected clone base");
         if let Some(parent_path) = parent
             && let Ok(Some(parent_record)) =
                 self.store.find_by_base_path(&parent_path.to_string_lossy())
         {
-            self.try_gc_base(parent_record.id(), boxes_dir);
+            self.try_gc_base(parent_record.id(), _boxes_dir);
         }
     }
 
-    /// Walk the qcow2 backing chain hop-by-hop to find the first parent that lives in bases_dir.
-    ///
-    /// Stops immediately on the first hit in `bases_dir` without reading deeper ancestors.
-    /// Returns `Err` if reading the chain fails before a parent base is found.
+    /// Test-only chain helper retained for existing unit coverage.
+    #[cfg(test)]
     pub(crate) fn find_parent_base(&self, qcow2_path: &Path) -> BoxliteResult<Option<PathBuf>> {
         let mut current = qcow2_path.to_path_buf();
-
         for _ in 0..super::qcow2::MAX_BACKING_CHAIN_DEPTH {
             match super::qcow2::read_next_backing_path(&current)? {
-                Some(backing) => {
-                    if backing.starts_with(&self.bases_dir) {
-                        return Ok(Some(backing));
-                    }
-                    current = backing;
-                }
+                Some(backing) if backing.starts_with(&self.bases_dir) => return Ok(Some(backing)),
+                Some(backing) => current = backing,
                 None => break,
             }
         }
@@ -873,6 +856,7 @@ mod tests {
             created_at: 0,
         };
         mgr.store().insert(&bd2).unwrap();
+        index(&mgr, &base2_file);
 
         // No refs → GC base-2 → cascades to base-1
         mgr.try_gc_base(&base_id("base0002"), &dir.path().join("boxes"));
@@ -1011,6 +995,15 @@ mod tests {
             .unwrap();
     }
 
+    fn index(mgr: &BaseDiskManager, disk: &Path) {
+        let parent = crate::disk::read_backing_file_path(disk).unwrap().unwrap();
+        mgr.backing
+            .begin(&[], &[(parent, disk.to_string_lossy().into_owned())])
+            .unwrap()
+            .commit()
+            .unwrap();
+    }
+
     /// Only a file that *nothing* claims may be deleted.
     ///
     /// The per-kind collectors iterate DB records, so a file whose row is gone is
@@ -1039,10 +1032,9 @@ mod tests {
         age(&backed);
         let box_disks = boxes_dir.join("box-1").join("disks");
         std::fs::create_dir_all(&box_disks).unwrap();
-        write_qcow2_with_backing(
-            &box_disks.join(disk_filenames::GUEST_ROOTFS_DISK),
-            Some(&backed.to_string_lossy()),
-        );
+        let guest = box_disks.join(disk_filenames::GUEST_ROOTFS_DISK);
+        write_qcow2_with_backing(&guest, Some(&backed.to_string_lossy()));
+        index(&mgr, &guest);
 
         // 4. No DB row, but a container overlay backs onto it. Scanning only
         //    guest-rootfs.qcow2 would delete this one.
@@ -1051,10 +1043,9 @@ mod tests {
         age(&clone_base);
         let box2_disks = boxes_dir.join("box-2").join("disks");
         std::fs::create_dir_all(&box2_disks).unwrap();
-        write_qcow2_with_backing(
-            &box2_disks.join(disk_filenames::CONTAINER_DISK),
-            Some(&clone_base.to_string_lossy()),
-        );
+        let overlay = box2_disks.join(disk_filenames::CONTAINER_DISK);
+        write_qcow2_with_backing(&overlay, Some(&clone_base.to_string_lossy()));
+        index(&mgr, &overlay);
 
         let removed = mgr.gc_orphans(&boxes_dir).unwrap();
 
@@ -1085,13 +1076,13 @@ mod tests {
         let bd2 = mgr.bases_dir.join("chain002.qcow2");
         write_qcow2_with_backing(&bd2, Some(&bd1.to_string_lossy()));
         age(&bd2);
+        index(&mgr, &bd2);
 
         let box_disks = boxes_dir.join("box-1").join("disks");
         std::fs::create_dir_all(&box_disks).unwrap();
-        write_qcow2_with_backing(
-            &box_disks.join(disk_filenames::CONTAINER_DISK),
-            Some(&bd2.to_string_lossy()),
-        );
+        let overlay = box_disks.join(disk_filenames::CONTAINER_DISK);
+        write_qcow2_with_backing(&overlay, Some(&bd2.to_string_lossy()));
+        index(&mgr, &overlay);
 
         let removed = mgr.gc_orphans(&boxes_dir).unwrap();
 
@@ -1119,6 +1110,7 @@ mod tests {
         let bd2 = mgr.bases_dir.join("child001.qcow2");
         write_qcow2_with_backing(&bd2, Some(&bd1.to_string_lossy()));
         age(&bd2);
+        index(&mgr, &bd2);
         insert_row(&mgr, "child001", BaseDiskKind::CloneBase, &bd2);
 
         let removed = mgr.gc_orphans(&dir.path().join("boxes")).unwrap();
@@ -1212,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn gc_orphans_aborts_when_overlay_header_is_truncated() {
+    fn gc_orphans_ignores_untracked_truncated_overlay() {
         let (dir, mgr) = setup();
         let boxes_dir = dir.path().join("boxes");
 
@@ -1227,19 +1219,16 @@ mod tests {
 
         let result = mgr.gc_orphans(&boxes_dir);
 
+        assert_eq!(result.unwrap(), 1);
         assert!(
-            result.is_err(),
-            "truncated overlay header must abort GC rather than risk deleting a live base"
-        );
-        assert!(
-            backed.exists(),
-            "live base disk must survive when overlay header cannot be parsed"
+            !backed.exists(),
+            "untracked header is not a database dependency"
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn gc_orphans_aborts_when_overlay_is_unreadable() {
+    fn gc_orphans_ignores_untracked_unreadable_overlay() {
         use std::os::unix::fs::PermissionsExt;
 
         if unsafe { libc::geteuid() } == 0 {
@@ -1262,13 +1251,10 @@ mod tests {
         let result = mgr.gc_orphans(&boxes_dir);
         std::fs::set_permissions(&overlay, std::fs::Permissions::from_mode(0o644)).unwrap();
 
+        assert_eq!(result.unwrap(), 1);
         assert!(
-            result.is_err(),
-            "unreadable overlay must abort GC rather than risk deleting a live base"
-        );
-        assert!(
-            backed.exists(),
-            "live base disk must survive when overlay cannot be read"
+            !backed.exists(),
+            "untracked overlay is not a database dependency"
         );
     }
 
@@ -1343,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn try_gc_base_fails_closed_when_child_header_is_unreadable_or_corrupted() {
+    fn try_gc_base_ignores_untracked_corrupt_header() {
         let (dir, mgr) = setup();
         let boxes_dir = dir.path().join("boxes");
 
@@ -1369,13 +1355,10 @@ mod tests {
 
         mgr.try_gc_base(&child_id, &boxes_dir);
         assert!(
-            mgr.store().find_by_id(&child_id).unwrap().is_some(),
-            "child DB record must remain intact when find_parent_base fails"
+            mgr.store().find_by_id(&child_id).unwrap().is_none(),
+            "no intent or committed edge names the corrupt child"
         );
-        assert!(
-            child.exists(),
-            "child base file must remain intact when find_parent_base fails"
-        );
+        assert!(!child.exists());
     }
 
     #[cfg(unix)]

@@ -595,7 +595,7 @@ impl GuestRootfsManager {
     ///   `disk.qcow2` and `disks/guest-rootfs.qcow2`)
     fn gc_inner(
         &self,
-        boxes_dir: &Path,
+        _boxes_dir: &Path,
         current_minimal_key: Option<&str>,
     ) -> BoxliteResult<usize> {
         let records = self
@@ -608,7 +608,12 @@ impl GuestRootfsManager {
         }
 
         // Collect all referenced backing file paths from box qcow2 overlays.
-        let referenced = self.base_disk_mgr.referenced_backing_paths(boxes_dir)?;
+        let referenced: std::collections::HashSet<PathBuf> = self
+            .base_disk_mgr
+            .backing()
+            .all_parents()?
+            .into_iter()
+            .collect();
 
         tracing::info!(
             referenced_count = referenced.len(),
@@ -622,10 +627,11 @@ impl GuestRootfsManager {
 
         for record in &records {
             let base_path = PathBuf::from(record.base_path());
+            let canonical = PathBuf::from(crate::db::backing::canon(&base_path));
             let version_key = record.name().unwrap_or("");
 
             // Keep entries referenced by existing boxes
-            if referenced.contains(&base_path) {
+            if referenced.contains(&canonical) {
                 preserved_referenced += 1;
                 continue;
             }
@@ -1134,6 +1140,18 @@ mod tests {
 
         let base_disk_mgr = BaseDiskManager::new(bases_dir, store);
         let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
+        mgr.base_disk_mgr
+            .backing()
+            .begin(
+                &[],
+                &[(
+                    backing_str.to_string(),
+                    qcow2_path.to_string_lossy().into_owned(),
+                )],
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
 
         let removed = mgr.gc_inner(&boxes_dir, None).unwrap();
         assert_eq!(removed, 1);

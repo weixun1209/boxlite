@@ -99,6 +99,12 @@ disk still uses it. A clone being registered or an incomplete disk check leaves
 the base in place. If the batch fails before any clone registers, the base can
 remain on disk.
 
+QCOW2 backing edges are indexed in the `disk_backing` table. A mutation first
+writes an `intent` row, performs the file operation, then marks the edge `done`.
+Startup recovery reads headers only for disks named by intents. Steady-state
+snapshot and base collection trusts `done` rows; an `intent` on the target edge
+alone triggers a fail-closed header check.
+
 ## Box archive formats
 
 BoxLite exports boxes as `.boxlite` archives using zstd-compressed tar (with

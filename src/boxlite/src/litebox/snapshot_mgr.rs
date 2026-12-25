@@ -40,6 +40,7 @@ pub(crate) struct SnapshotCopy {
     source: PathBuf,
     directory: tempfile::TempDir,
     info: SnapshotInfo,
+    intent: crate::db::backing::Intent,
 }
 
 // ============================================================================
@@ -115,11 +116,18 @@ pub(crate) fn validate_snapshot_name(name: &str) -> BoxliteResult<()> {
 #[derive(Clone)]
 pub(crate) struct SnapshotManager {
     store: SnapshotStore,
+    backing: crate::db::BackingDb,
 }
 
 impl SnapshotManager {
     pub(crate) fn new(store: SnapshotStore) -> Self {
-        Self { store }
+        let backing = crate::db::BackingDb::new(store.db());
+        Self { store, backing }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backing(&self) -> &crate::db::BackingDb {
+        &self.backing
     }
 
     /// Expose the underlying store for direct queries.
@@ -183,33 +191,54 @@ impl SnapshotManager {
                 size_bytes: 0,
             },
         };
+        let edges: Vec<_> = crate::disk::read_backing_file_path(&source)?
+            .map(|parent| vec![(parent, path.to_string_lossy().into_owned())])
+            .unwrap_or_default();
+        let intent = self.backing.begin(&[], &edges)?;
         Ok(SnapshotCopy {
             source,
             directory,
             info,
+            intent,
         })
     }
 
     pub(crate) fn copy_disk(mut copy: SnapshotCopy) -> BoxliteResult<SnapshotCopy> {
-        copy.info.disk_info = crate::disk::copy_qcow2(&copy.source, copy.info.disk_info.as_path())?;
+        match crate::disk::copy_qcow2(&copy.source, copy.info.disk_info.as_path()) {
+            Ok(info) => copy.info.disk_info = info,
+            Err(error) => {
+                if !copy.info.disk_info.as_path().exists() {
+                    let _ = copy.intent.abort();
+                }
+                return Err(error);
+            }
+        }
         Ok(copy)
     }
 
     pub(crate) fn publish_copy(&self, copy: SnapshotCopy) -> BoxliteResult<SnapshotInfo> {
-        File::open(copy.info.disk_info.as_path())?.sync_all()?;
+        let SnapshotCopy {
+            directory,
+            info,
+            intent,
+            ..
+        } = copy;
+        File::open(info.disk_info.as_path())?.sync_all()?;
         // Persist the entry at each level up to the already-created box directory.
-        for dir in copy.directory.path().ancestors().take(3) {
+        for dir in directory.path().ancestors().take(3) {
             File::open(dir)?.sync_all()?;
         }
 
-        let directory = copy.directory.keep();
-        let info = copy.info;
+        let directory = directory.keep();
         if let Err(error) = self.store.save(&info) {
             if matches!(self.get(&info.box_id, &info.name), Ok(None)) {
-                let _ = fs::remove_dir_all(&directory);
+                if fs::remove_dir_all(&directory).is_ok() || !directory.exists() {
+                    let _ = intent.abort();
+                }
             }
             return Err(error);
         }
+        intent.commit()?;
         Ok(info)
     }
 
@@ -233,6 +262,20 @@ impl SnapshotManager {
 
         // Move the disk into the snapshot and create a COW child at the original path.
         let snap_disk = snapshot_dir.join(disk_filenames::CONTAINER_DISK);
+        let mut edges = vec![(
+            snap_disk.to_string_lossy().into_owned(),
+            container_disk.to_string_lossy().into_owned(),
+        )];
+        if let Some(parent) = crate::disk::read_backing_file_path(&container_disk)? {
+            edges.push((parent, snap_disk.to_string_lossy().into_owned()));
+        }
+        let intent = self.backing.begin(
+            &[
+                container_disk.to_string_lossy().into_owned(),
+                snap_disk.to_string_lossy().into_owned(),
+            ],
+            &edges,
+        )?;
         let forked = crate::disk::fork_qcow2(&container_disk, &snap_disk)?;
         let disk_info = crate::disk::DiskInfo::from(&forked);
         // forked is persistent (won't be deleted on drop)
@@ -248,6 +291,7 @@ impl SnapshotManager {
             disk_info,
         };
         self.store.save(&info)?;
+        intent.commit()?;
 
         Ok(info)
     }
@@ -262,8 +306,8 @@ impl SnapshotManager {
         &self,
         box_id: &str,
         name: &str,
-        container_disk: &Path,
-        bases_dir: &Path,
+        _container_disk: &Path,
+        _bases_dir: &Path,
     ) -> BoxliteResult<()> {
         let info = self.store.find(box_id, name)?.ok_or_else(|| {
             BoxliteError::NotFound(format!(
@@ -287,134 +331,25 @@ impl SnapshotManager {
             return Ok(());
         }
 
-        // Check 1: Box's current container disk depends on this snapshot.
-        let container_exists = container_disk.try_exists().map_err(|e| {
+        if self.backing.is_referenced(&snap_disk).map_err(|e| {
             BoxliteError::Storage(format!(
-                "Cannot remove snapshot '{}': failed to inspect container disk {}: {}",
-                name,
-                container_disk.display(),
-                e
+                "Cannot check snapshot '{}' dependencies: {e}",
+                name
             ))
-        })?;
-        if container_exists && crate::disk::is_backing_dependency(&snap_disk, container_disk)? {
+        })? {
             return Err(BoxliteError::InvalidState(
-                "Cannot remove snapshot: current disk depends on this snapshot. \
-                 Restore a different snapshot first."
-                    .to_string(),
+                "Cannot remove snapshot: a live disk depends on this snapshot".to_string(),
             ));
         }
 
-        // Check 2: Other snapshot disks for this box depend on this snapshot.
-        let all_snapshots = self.store.list(box_id)?;
-        for other in &all_snapshots {
-            if other.id == info.id {
-                continue; // Skip self.
-            }
-            let other_disk = other.disk_info.to_path_buf();
-            let other_exists = other_disk.try_exists().map_err(|e| {
-                BoxliteError::Storage(format!(
-                    "Cannot remove snapshot '{}': failed to inspect snapshot disk {}: {}",
-                    name,
-                    other_disk.display(),
-                    e
-                ))
-            })?;
-            if other_exists && crate::disk::is_backing_dependency(&snap_disk, &other_disk)? {
-                return Err(BoxliteError::InvalidState(format!(
-                    "Cannot remove snapshot '{}': snapshot '{}' depends on it via backing chain",
-                    name, other.name
-                )));
-            }
-        }
-
-        // Check 3: Clone base disks in bases/ depend on this snapshot.
-        match std::fs::read_dir(bases_dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(|e| {
-                        BoxliteError::Storage(format!(
-                            "Cannot remove snapshot '{}': failed to read entry in bases dir {}: {}",
-                            name,
-                            bases_dir.display(),
-                            e
-                        ))
-                    })?;
-                    let path = entry.path();
-                    let file_type = entry.file_type().map_err(|e| {
-                        BoxliteError::Storage(format!(
-                            "Cannot remove snapshot '{}': failed to inspect {}: {}",
-                            name,
-                            path.display(),
-                            e
-                        ))
-                    })?;
-                    if file_type.is_dir() {
-                        continue;
-                    }
-                    if !path.extension().is_some_and(|ext| ext == "qcow2") {
-                        continue;
-                    }
-                    if file_type.is_symlink() {
-                        match std::fs::metadata(&path) {
-                            Ok(meta) if meta.is_dir() => continue,
-                            Ok(meta) if meta.is_file() => {}
-                            Ok(_) => {
-                                return Err(BoxliteError::Storage(format!(
-                                    "Cannot remove snapshot '{}': symlink {} does not point to a regular file",
-                                    name,
-                                    path.display()
-                                )));
-                            }
-                            Err(e) => {
-                                return Err(BoxliteError::Storage(format!(
-                                    "Cannot remove snapshot '{}': failed to inspect symlink {}: {}",
-                                    name,
-                                    path.display(),
-                                    e
-                                )));
-                            }
-                        }
-                    } else if !file_type.is_file() {
-                        continue;
-                    }
-                    if crate::disk::is_backing_dependency(&snap_disk, &path)? {
-                        return Err(BoxliteError::InvalidState(format!(
-                            "Cannot remove snapshot '{}': a clone base disk ({}) depends on it",
-                            name,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        )));
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(BoxliteError::Storage(format!(
-                    "Cannot remove snapshot '{}': failed to read bases dir {}: {}",
-                    name,
-                    bases_dir.display(),
-                    e
-                )));
-            }
-        }
-
-        // All checks passed — safe to delete.
-        // Delete DB record first (authoritative metadata), then filesystem.
-        // If crash occurs between the two, orphaned files are harmless and
-        // cleaned up by remove_all_for_box() during box deletion.
+        let intent = self
+            .backing
+            .begin(&[snap_disk.to_string_lossy().into_owned()], &[])?;
         self.store.delete(&info.id)?;
-
-        let snap_dir = snap_disk.parent().unwrap_or(Path::new(""));
-        if snap_dir.exists()
-            && let Err(e) = std::fs::remove_dir_all(snap_dir)
-        {
-            tracing::warn!(
-                snapshot = %name,
-                dir = %snap_dir.display(),
-                error = %e,
-                "Failed to remove snapshot directory (DB record already deleted)"
-            );
+        let dir = snap_disk.parent().unwrap_or(Path::new(""));
+        if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
+            intent.commit()?;
         }
-
         Ok(())
     }
 
@@ -442,6 +377,17 @@ impl SnapshotManager {
 
         // Replace current container disk with a COW child of the snapshot.
         let container_disk = disks_dir.join(disk_filenames::CONTAINER_DISK);
+        let guest_disk = disks_dir.join(disk_filenames::GUEST_ROOTFS_DISK);
+        let intent = self.backing.begin(
+            &[
+                container_disk.to_string_lossy().into_owned(),
+                guest_disk.to_string_lossy().into_owned(),
+            ],
+            &[(
+                snap_disk.to_string_lossy().into_owned(),
+                container_disk.to_string_lossy().into_owned(),
+            )],
+        )?;
         if container_disk.exists() {
             std::fs::remove_file(&container_disk).map_err(|e| {
                 BoxliteError::Storage(format!("Failed to remove current container disk: {}", e))
@@ -457,10 +403,10 @@ impl SnapshotManager {
         .leak();
 
         // Delete guest-rootfs.qcow2 so next start recreates it fresh from cache.
-        let guest_disk = disks_dir.join(disk_filenames::GUEST_ROOTFS_DISK);
         if guest_disk.exists() {
             let _ = std::fs::remove_file(&guest_disk);
         }
+        intent.commit()?;
 
         Ok(())
     }
@@ -469,25 +415,95 @@ impl SnapshotManager {
     ///
     /// Best-effort: logs errors but doesn't fail. Used during box deletion.
     pub(crate) fn remove_all_for_box(&self, box_id: &str, box_home: &Path) {
-        // Delete snapshot directory tree.
-        let snapshots_dir = box_home.join("snapshots");
-        if snapshots_dir.exists()
-            && let Err(e) = std::fs::remove_dir_all(&snapshots_dir)
-        {
-            tracing::warn!(
-                box_id = %box_id,
-                error = %e,
-                "Failed to remove snapshots directory"
-            );
+        let snaps = match self.store.list(box_id) {
+            Ok(snaps) => snaps,
+            Err(error) => {
+                tracing::warn!(%error, "Cannot list snapshots; retaining snapshot files");
+                return;
+            }
+        };
+        let home = crate::db::backing::canon(&box_home.join("snapshots"));
+        let mut retained: Vec<String> = Vec::new();
+        // Newest first: a retained child keeps its older parent on the same chain.
+        for info in &snaps {
+            let disk = info.disk_info.to_path_buf();
+            let canonical = crate::db::backing::canon(&disk);
+            if !disk.exists() {
+                if let Ok(op) = self.backing.begin(std::slice::from_ref(&canonical), &[]) {
+                    let _ = op.commit();
+                }
+                continue;
+            }
+            let keep = self
+                .backing
+                .any_reference(&disk, |owner| {
+                    !Path::new(owner).starts_with(&home)
+                        || retained.iter().any(|path| path == owner)
+                })
+                .unwrap_or(true);
+            if keep {
+                retained.push(canonical);
+                continue;
+            }
+            let op = match self.backing.begin(std::slice::from_ref(&canonical), &[]) {
+                Ok(op) => op,
+                Err(error) => {
+                    tracing::warn!(%error, path=%disk.display(), "Retaining snapshot");
+                    retained.push(canonical);
+                    continue;
+                }
+            };
+            let dir = disk.parent().unwrap_or(Path::new(""));
+            if !dir.exists() || fs::remove_dir_all(dir).is_ok() {
+                let _ = op.commit();
+            }
+        }
+        if let Err(error) = self.store.delete_all_for_box(box_id) {
+            tracing::warn!(%error, "Cannot delete snapshot records for removed box");
         }
 
-        // Delete all DB records for this box.
-        if let Err(e) = self.store.delete_all_for_box(box_id) {
-            tracing::warn!(
-                box_id = %box_id,
-                error = %e,
-                "Failed to delete snapshot DB records"
-            );
+        let dir = box_home.join("snapshots");
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let canonical = crate::db::backing::canon(&path);
+            if retained
+                .iter()
+                .any(|kept| Path::new(kept).starts_with(&canonical))
+            {
+                continue;
+            }
+            let disk = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                path.join(disk_filenames::CONTAINER_DISK)
+            } else if path.extension().is_some_and(|e| e == "qcow2") {
+                path.clone()
+            } else {
+                continue;
+            };
+            if !disk.exists() {
+                continue;
+            }
+            let owner = crate::db::backing::canon(&disk);
+            let keep = self
+                .backing
+                .any_reference(&disk, |p| {
+                    !Path::new(p).starts_with(&home) || retained.iter().any(|r| r == p)
+                })
+                .unwrap_or(true);
+            if keep {
+                continue;
+            }
+            let op = match self.backing.begin(std::slice::from_ref(&owner), &[]) {
+                Ok(op) => op,
+                Err(_) => continue,
+            };
+            let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            if removed.is_ok() {
+                let _ = op.commit();
+            }
         }
     }
 }
@@ -642,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_fails_closed_when_base_qcow2_is_corrupted() {
+    fn test_remove_ignores_untracked_corrupt_base_file() {
         let home = tempfile::tempdir().unwrap();
         let manager = SnapshotManager::new(SnapshotStore::new(
             crate::db::Database::open(&home.path().join("boxlite.db")).unwrap(),
@@ -668,23 +684,14 @@ mod tests {
             &bases_dir,
         );
 
-        assert!(
-            result.is_err(),
-            "corrupted qcow2 in bases_dir must block snapshot removal fail-closed"
-        );
-        assert!(
-            manager.get("box", "snap-1").unwrap().is_some(),
-            "snapshot DB record must remain intact on Check 3 error"
-        );
-        assert!(
-            published.disk_info.as_path().is_file(),
-            "snapshot disk file must remain intact on Check 3 error"
-        );
+        result.unwrap();
+        assert!(manager.get("box", "snap-1").unwrap().is_none());
+        assert!(!published.disk_info.as_path().exists());
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_remove_blocks_when_base_qcow2_symlink_depends_on_snapshot() {
+    fn test_remove_ignores_untracked_base_symlink() {
         let home = tempfile::tempdir().unwrap();
         let manager = SnapshotManager::new(SnapshotStore::new(
             crate::db::Database::open(&home.path().join("boxlite.db")).unwrap(),
@@ -719,17 +726,14 @@ mod tests {
             &bases_dir,
         );
 
-        assert!(
-            matches!(result, Err(BoxliteError::InvalidState(_))),
-            "valid qcow2 symlink depending on snapshot must block removal, got: {result:?}"
-        );
-        assert!(manager.get("box", "snap-1").unwrap().is_some());
-        assert!(published.disk_info.as_path().is_file());
+        result.unwrap();
+        assert!(manager.get("box", "snap-1").unwrap().is_none());
+        assert!(!published.disk_info.as_path().exists());
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_remove_fails_closed_when_base_qcow2_symlink_is_dangling() {
+    fn test_remove_ignores_untracked_dangling_symlink() {
         let home = tempfile::tempdir().unwrap();
         let manager = SnapshotManager::new(SnapshotStore::new(
             crate::db::Database::open(&home.path().join("boxlite.db")).unwrap(),
@@ -759,12 +763,9 @@ mod tests {
             &bases_dir,
         );
 
-        assert!(
-            matches!(result, Err(BoxliteError::Storage(_))),
-            "dangling qcow2 symlink in bases_dir must fail closed, got: {result:?}"
-        );
-        assert!(manager.get("box", "snap-1").unwrap().is_some());
-        assert!(published.disk_info.as_path().is_file());
+        result.unwrap();
+        assert!(manager.get("box", "snap-1").unwrap().is_none());
+        assert!(!published.disk_info.as_path().exists());
     }
 
     #[cfg(unix)]

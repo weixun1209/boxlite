@@ -243,10 +243,28 @@ async fn run_container_rootfs(
     // immediately after publish.
     let ctx_guard = std::sync::Arc::clone(ctx);
     let resolved_for_guard = resolved_image.clone();
+    let backing = runtime.base_disk_mgr.backing().clone();
     let disk = tokio::task::spawn_blocking(move || {
+        let edge = match &rootfs_result {
+            ContainerRootfsPrepResult::DiskImage { base_disk_path, .. } => Some((
+                base_disk_path.to_string_lossy().into_owned(),
+                layout_clone.disk_path().to_string_lossy().into_owned(),
+            )),
+            _ => None,
+        };
+        let intent = span.in_scope(|| {
+            backing.begin(&[], edge.as_ref().map(std::slice::from_ref).unwrap_or(&[]))
+        })?;
         let staged =
-            span.in_scope(|| stage_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))?;
+            match span.in_scope(|| stage_cow_disk(&rootfs_result, &layout_clone, disk_size_gb)) {
+                Ok(staged) => staged,
+                Err(error) => {
+                    let _ = intent.abort();
+                    return Err(error);
+                }
+            };
         let disk = staged.publish()?;
+        intent.commit()?;
         {
             let mut guard_ctx = ctx_guard.blocking_lock();
             guard_ctx.guard.mark_rootfs_initialized();

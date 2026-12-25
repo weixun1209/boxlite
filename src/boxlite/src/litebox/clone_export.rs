@@ -152,12 +152,34 @@ impl BoxImpl {
                     match status {
                         BoxStatus::Running => {
                             let (id, file) = base_manager.reserve_clone_base()?;
+                            let edges: Vec<_> =
+                                crate::disk::read_backing_file_path(&src_container)?
+                                    .map(|parent| {
+                                        vec![(parent, file.path().to_string_lossy().into_owned())]
+                                    })
+                                    .unwrap_or_default();
+                            let intent = base_manager.backing().begin(&[], &edges)?;
                             let disk_info = self
                                 .copy_with_quiesce(|| {
                                     crate::disk::copy_qcow2(&src_container, file.path())
                                 })
-                                .await?;
-                            base_manager.publish_clone_base(id, file, disk_info, self.id().as_str())
+                                .await;
+                            let disk_info = match disk_info {
+                                Ok(info) => info,
+                                Err(error) => {
+                                    drop(file);
+                                    let _ = intent.abort();
+                                    return Err(error);
+                                }
+                            };
+                            let base = base_manager.publish_clone_base(
+                                id,
+                                file,
+                                disk_info,
+                                self.id().as_str(),
+                            )?;
+                            intent.commit()?;
+                            Ok(base)
                         }
                         BoxStatus::Paused | BoxStatus::Stopping | BoxStatus::Unknown => {
                             Err(BoxliteError::InvalidState(format!(

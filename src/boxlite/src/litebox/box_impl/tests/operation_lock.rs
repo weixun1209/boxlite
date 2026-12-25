@@ -1704,8 +1704,11 @@ async fn snapshot_create_restore_remove_and_marker_failure_release_admission() {
     assert_disk_admission_released(&bx);
     // Detach the live disk using the production flattener, making removal safe.
     let flat = runtime.layout.temp_dir().join("flat.qcow2");
+    let owner = crate::db::backing::canon(&disk);
+    let detach = runtime.snapshot_mgr.backing().begin(&[owner], &[]).unwrap();
     Qcow2Helper::flatten(&disk, &flat).unwrap();
     std::fs::rename(&flat, &disk).unwrap();
+    detach.commit().unwrap();
     snapshots.remove(&snapshot.name).await.unwrap();
     assert!(snapshots.get(&snapshot.name).await.unwrap().is_none());
     assert!(!snapshot.disk_info.as_path().exists());

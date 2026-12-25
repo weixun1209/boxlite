@@ -6,6 +6,7 @@
 //!
 //! Uses JSON blob pattern for flexibility with queryable columns for performance.
 
+pub(crate) mod backing;
 pub(crate) mod base_disk;
 mod boxes;
 mod images;
@@ -23,6 +24,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
+pub(crate) use backing::BackingDb;
 pub(crate) use base_disk::BaseDiskStore;
 pub(crate) use boxes::BoxOrigin;
 pub use boxes::BoxStore;
